@@ -1,4 +1,5 @@
 #import "IGLyricsService.h"
+#import "IGAIService.h"
 
 @interface IGLyricsService ()
 @end
@@ -29,7 +30,13 @@ static NSData *IGLyricsRunCurl(NSArray *args, int *statusOut) {
 
     @try {
         NSTask *task = [[[NSTask alloc] init] autorelease];
-        [task setLaunchPath:@"/usr/bin/curl"];
+        NSString *curlPath = IGAICurlExecutablePath();
+        [task setLaunchPath:curlPath];
+        if ([curlPath rangeOfString:@"/Contents/Resources/LegacyCurl/"].location != NSNotFound) {
+            NSMutableDictionary *environment = [NSMutableDictionary dictionaryWithDictionary:[[NSProcessInfo processInfo] environment]];
+            environment[@"DYLD_LIBRARY_PATH"] = [[curlPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"lib"];
+            [task setEnvironment:environment];
+        }
         [task setArguments:args];
         [task setStandardOutput:stdoutHandle];
         [task setStandardError:stderrHandle];
@@ -93,13 +100,13 @@ static NSData *IGLyricsRunCurl(NSArray *args, int *statusOut) {
             return nil;
         }
         NSString *urlString = [NSString stringWithFormat:@"https://api.lyrics.ovh/v1/%@/%@", escapedArtist, escapedTitle];
-        NSMutableArray *args = [NSMutableArray arrayWithArray:@[@"-sSL", @"-m", @"10", @"--write-out", @"\n%{http_code}"]];
+        NSMutableArray *args = [NSMutableArray arrayWithArray:@[@"--disable", @"-sSL", @"--proto-redir", @"=https", @"--connect-timeout", @"4", @"--max-time", @"10", @"--max-filesize", @"524288", @"--write-out", @"\n%{http_code}"]];
         IGLyricsAddCACertIfAvailable(args);
         [args addObject:urlString];
         int status = -1;
         NSData *data = IGLyricsRunCurl(args, &status);
         if (status != 0 || [data length] == 0) {
-            if (errorMessage) *errorMessage = @"Lyrics request failed or timed out.";
+            if (errorMessage) *errorMessage = status == 28 ? @"The lyrics service timed out." : [NSString stringWithFormat:@"Could not reach the lyrics service (curl %d).", status];
             return nil;
         }
         NSString *response = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];

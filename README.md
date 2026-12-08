@@ -76,18 +76,19 @@ You can find the compiled release versions in the [Releases](https://github.com/
 
 | Download | Best for | Minimum macOS | Notes |
 | --- | --- | --- | --- |
-| [`Syncrosa_Cocoa_v3.7.1.dmg`](https://github.com/MiChiRose/Syncrosa/releases/download/v3.7.1/Syncrosa_Cocoa_v3.7.1.dmg) | Vintage Intel Macs, HDD systems, iTunes libraries | OS X 10.9 | Open the disk image and drag Syncrosa to Applications. |
-| [`Syncrosa_Cocoa_v3.7.1.zip`](https://github.com/MiChiRose/Syncrosa/releases/download/v3.7.1/Syncrosa_Cocoa_v3.7.1.zip) | Cocoa ZIP download and updates from previous Cocoa versions | OS X 10.9 | Contains the same Cocoa app as the disk image. |
+| [`Syncrosa_Cocoa_v3.7.2.dmg`](https://github.com/MiChiRose/Syncrosa/releases/download/v3.7.2/Syncrosa_Cocoa_v3.7.2.dmg) | Vintage Intel Macs, HDD systems, iTunes libraries | OS X 10.9 | Open the disk image and drag Syncrosa to Applications. |
+| [`Syncrosa_Cocoa_v3.7.2.zip`](https://github.com/MiChiRose/Syncrosa/releases/download/v3.7.2/Syncrosa_Cocoa_v3.7.2.zip) | Cocoa ZIP download and updates from previous Cocoa versions | OS X 10.9 | Contains the same Cocoa app as the disk image. |
 | `Syncrosa_Python_v3.4.8.zip` | Original legacy Python track | OS X 10.9 | Uses the system Python runtime where available; rebuilt as an aligned 3.4.8 maintenance package with the Syncrosa update service. |
 | [`Syncrosa_SwiftUI_v3.7.0.zip`](https://github.com/MiChiRose/Syncrosa/releases/download/v3.7.0/Syncrosa_SwiftUI_v3.7.0.zip) | Modern Apple Silicon Macs | macOS 14 | Includes local track title editing with a preview and original file backups. |
 
 Each release includes a `SHA256SUMS.txt` file alongside its packages.
 
-### Latest Cocoa release 3.7.1
+### Latest Cocoa release 3.7.2
 
-- Check for updates from the Syncrosa menu or at the top of Settings. Syncrosa shows download progress and checks the disk image before opening it.
-- Choose **Open and Quit**, then drag Syncrosa to Applications in Finder.
-- Buttons have more consistent spacing and alignment in Overview, Settings, and Folder Fixer.
+- Missing album lookup compares recording duration and album credits, and checks a second Apple storefront when the first yields no reliable match.
+- Lyrics requests use the bundled TLS transport on legacy Macs.
+
+Choose **Check for Updates** in the Syncrosa menu. Once the download is ready, choose **Open and Quit**, then drag Syncrosa to Applications in Finder.
 
 ### Running the Application (Important)
 Because the application is distributed directly without an Apple Developer certificate (it uses ad-hoc signing), macOS Gatekeeper will block the first launch.

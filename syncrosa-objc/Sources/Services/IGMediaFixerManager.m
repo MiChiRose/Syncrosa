@@ -3,6 +3,7 @@
 #import "IGLyricsService.h"
 #import "IGLogger.h"
 #import "IGAIService.h"
+#import <math.h>
 
 static NSString *IGMediaJSONString(id value) {
     return [value isKindOfClass:[NSString class]] ? value : @"";
@@ -33,6 +34,14 @@ static BOOL IGMediaFieldIsMissing(id value, NSString *field) {
            [text caseInsensitiveCompare:[@"Unknown " stringByAppendingString:field]] == NSOrderedSame;
 }
 
+static BOOL IGMediaIsArtistCollection(NSDictionary *song) {
+    NSInteger artistID = [IGMediaJSONNumber(song[@"artistId"]) integerValue];
+    NSInteger collectionArtistID = [IGMediaJSONNumber(song[@"collectionArtistId"]) integerValue];
+    if (artistID > 0 && collectionArtistID > 0) return artistID == collectionArtistID;
+    NSString *collectionArtist = IGMediaMusicComparisonText(song[@"collectionArtistName"]);
+    return collectionArtist.length == 0 || [collectionArtist isEqualToString:IGMediaMusicComparisonText(song[@"artistName"])];
+}
+
 NSDictionary *IGMediaBestAppleMusicMatch(NSArray *results, NSString *artist, NSString *title, NSString *album) {
     if (IGMediaFieldIsMissing(artist, @"Artist") || IGMediaFieldIsMissing(title, @"Title")) return nil;
     NSString *requestedArtist = IGMediaMusicComparisonText(artist);
@@ -44,6 +53,7 @@ NSDictionary *IGMediaBestAppleMusicMatch(NSArray *results, NSString *artist, NSS
     for (id value in results) {
         if (![value isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *candidate = value;
+        if (requestedAlbum.length == 0 && !IGMediaIsArtistCollection(candidate)) continue;
         /* Compare the complete title. Dropping brackets loses Live/Remix/Remaster identity. */
         if (![IGMediaMusicComparisonText(candidate[@"artistName"]) isEqualToString:requestedArtist] ||
             ![IGMediaMusicComparisonText(candidate[@"trackName"]) isEqualToString:requestedTitle]) continue;
@@ -68,6 +78,67 @@ NSDictionary *IGMediaBestAppleMusicMatch(NSArray *results, NSString *artist, NSS
         }
     }
     return ambiguous ? nil : best;
+}
+
+// Edition and credit normalization here only supplies an album. It cannot
+// change track names, artist credits or numbering based on a different edition.
+static NSString *IGMediaStripSuffix(NSString *text, NSString *pattern) {
+    return [text stringByReplacingOccurrencesOfString:pattern withString:@""
+        options:(NSRegularExpressionSearch | NSCaseInsensitiveSearch) range:NSMakeRange(0, text.length)];
+}
+
+NSString *IGMediaAlbumForRecording(NSArray *results, NSString *artist, NSString *title, NSTimeInterval duration) {
+    if (duration <= 0 || IGMediaFieldIsMissing(artist, @"Artist") || IGMediaFieldIsMissing(title, @"Title")) return nil;
+    NSString *wantedArtist = IGMediaMusicComparisonText(artist);
+    NSString *wantedTitle = IGMediaMusicComparisonText(title);
+    NSArray *artistWords = [wantedArtist componentsSeparatedByString:@" "];
+    NSString *reversedArtist = artistWords.count == 2 ?
+        [NSString stringWithFormat:@"%@ %@", artistWords[1], artistWords[0]] : nil;
+    NSString *bestAlbum = nil;
+    NSInteger bestRank = -1;
+    BOOL ambiguous = NO;
+    for (id value in results) {
+        if (![value isKindOfClass:[NSDictionary class]] || !IGMediaIsArtistCollection(value)) continue;
+        NSString *kind = IGMediaJSONString(value[@"kind"]);
+        if (kind.length && ![kind isEqualToString:@"song"]) continue;
+        NSTimeInterval candidateDuration = [IGMediaJSONNumber(value[@"trackTimeMillis"]) doubleValue] / 1000.0;
+        if (candidateDuration <= 0 || fabs(candidateDuration - duration) > 2.5) continue;
+
+        NSString *rawTitle = IGMediaJSONString(value[@"trackName"]);
+        NSString *baseTitle = IGMediaStripSuffix(rawTitle, @"\\s*[\\[(](?:feat\\.?|featuring)\\s+[^)\\]]+[)\\]]$");
+        NSString *guestCredit = [rawTitle substringFromIndex:baseTitle.length];
+        guestCredit = IGMediaMusicComparisonText(guestCredit);
+        NSRange guestSpace = [guestCredit rangeOfString:@" "];
+        NSString *catalogArtist = IGMediaMusicComparisonText(value[@"artistName"]);
+        BOOL artistMatches = [catalogArtist isEqualToString:wantedArtist] || [catalogArtist isEqualToString:reversedArtist];
+        if (!artistMatches && guestSpace.location != NSNotFound) {
+            NSString *guests = [guestCredit substringFromIndex:NSMaxRange(guestSpace)];
+            guests = [guests stringByReplacingOccurrencesOfString:@" and " withString:@" "];
+            artistMatches = [[NSString stringWithFormat:@"%@ %@", catalogArtist, guests] isEqualToString:wantedArtist];
+        }
+        if (!artistMatches) continue;
+        NSString *remasterPattern = @"\\s*[\\[(](?:[0-9]{4} )?remastered(?: [0-9]{4})?[)\\]]$";
+        if (![IGMediaMusicComparisonText(baseTitle) isEqualToString:wantedTitle] &&
+            ![IGMediaMusicComparisonText(IGMediaStripSuffix(baseTitle, remasterPattern)) isEqualToString:wantedTitle]) continue;
+
+        NSString *album = IGMediaJSONString(value[@"collectionName"]);
+        if (IGMediaFieldIsMissing(album, @"Album")) continue;
+        NSString *family = IGMediaStripSuffix(album, @"\\s*[\\[(]deluxe(?: (?:version|edition))?[)\\]]$");
+        family = IGMediaStripSuffix(family, remasterPattern);
+        NSString *release = IGMediaStripSuffix(family, @"\\s+-\\s+(?:single|ep)$");
+        NSInteger rank = [release isEqualToString:family] ? 2 : 1;
+        // A remastered compilation is weaker evidence than an exact single.
+        if (![baseTitle isEqualToString:IGMediaStripSuffix(baseTitle, remasterPattern)] &&
+            [[release lowercaseString] rangeOfString:@"single collection"].location != NSNotFound) continue;
+        if (rank > bestRank) {
+            bestAlbum = release;
+            bestRank = rank;
+            ambiguous = NO;
+        } else if (rank == bestRank && ![IGMediaMusicComparisonText(bestAlbum) isEqualToString:IGMediaMusicComparisonText(release)]) {
+            ambiguous = YES;
+        }
+    }
+    return ambiguous ? nil : bestAlbum;
 }
 
 NSDictionary *IGMediaMissingMetadataProperties(NSDictionary *track, NSDictionary *metadata, NSString *lyrics, NSDictionary *options) {
@@ -171,7 +242,11 @@ static NSData *IGMediaRunCurlWithLimit(NSArray *args, int *statusOut, unsigned l
         status = exceededLimit ? -2 : [task terminationStatus];
         [stdoutHandle closeFile];
         [stderrHandle closeFile];
-        if (!exceededLimit) data = [NSData dataWithContentsOfFile:stdoutPath];
+        if (!exceededLimit) {
+            unsigned long long outputSize = [[[NSFileManager defaultManager] attributesOfItemAtPath:stdoutPath error:nil] fileSize];
+            if (maximumBytes > 0 && outputSize > maximumBytes) status = -2;
+            else data = [NSData dataWithContentsOfFile:stdoutPath];
+        }
         if (status != 0) {
             NSData *stderrData = [NSData dataWithContentsOfFile:stderrPath];
             NSString *stderrText = @"";
@@ -506,34 +581,62 @@ static NSArray *IGMediaTVMazeEpisodeMatches(NSData *data, NSInteger requestedSea
     return normalized;
 }
 
-- (NSDictionary *)appleMetadataForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album errorMessage:(NSString **)errorMessage {
-    if (errorMessage) *errorMessage = nil;
-    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"only_local_mode"]) return nil;
-    if (IGMediaFieldIsMissing(artist, @"Artist") || IGMediaFieldIsMissing(title, @"Title")) return nil;
-    NSString *searchTerm = [NSString stringWithFormat:@"%@ %@", artist, title];
-    NSString *urlString = [NSString stringWithFormat:@"https://itunes.apple.com/search?term=%@&media=music&entity=song&limit=25", IGMediaEncodeURLComponent(searchTerm)];
-    @try {
-        NSMutableArray *args = [NSMutableArray arrayWithArray:@[@"-fsSL", @"-m", @"20"]];
-        IGMediaAddCACertIfAvailable(args);
-        [args addObject:urlString];
-        int status = -1;
-        NSData *data = IGMediaRunCurlWithLimit(args, &status, 4ULL * 1024ULL * 1024ULL);
-        if (status != 0 || [data length] == 0) {
-            if (errorMessage) *errorMessage = @"Apple metadata request failed or timed out.";
-            return nil;
-        }
-        NSError *parseError = nil;
-        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseError];
-        id results = [json isKindOfClass:[NSDictionary class]] ? [json objectForKey:@"results"] : nil;
-        if (parseError || ![results isKindOfClass:[NSArray class]]) {
-            if (errorMessage) *errorMessage = @"Apple metadata returned an invalid response.";
-            return nil;
-        }
-        return IGMediaBestAppleMusicMatch(results, artist, title, album);
-    } @catch (NSException *exception) {
-        if (errorMessage) *errorMessage = @"Apple metadata request could not be completed.";
+- (NSArray *)appleSongResultsForTerm:(NSString *)term storefront:(NSString *)storefront errorMessage:(NSString **)errorMessage {
+    NSString *urlString = [NSString stringWithFormat:@"https://itunes.apple.com/search?term=%@&country=%@&media=music&entity=song&limit=35&lang=en_us",
+        IGMediaEncodeURLComponent(term), IGMediaEncodeURLComponent(storefront)];
+    NSMutableArray *args = [NSMutableArray arrayWithArray:@[@"--disable", @"-fsSL", @"--proto-redir", @"=https",
+        @"--connect-timeout", @"4", @"--max-time", @"8", @"--max-filesize", @"4194304"]];
+    IGMediaAddCACertIfAvailable(args);
+    [args addObjectsFromArray:@[@"--url", urlString]];
+    int status = -1;
+    NSData *data = IGMediaRunCurlWithLimit(args, &status, 4ULL * 1024ULL * 1024ULL);
+    if (status != 0) {
+        if (errorMessage) *errorMessage = status == 28 ? @"Apple’s music catalog timed out." :
+            [NSString stringWithFormat:@"Could not reach Apple’s music catalog (curl %d).", status];
         return nil;
     }
+    id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    id results = [json isKindOfClass:[NSDictionary class]] ? json[@"results"] : nil;
+    if (![results isKindOfClass:[NSArray class]]) {
+        if (errorMessage) *errorMessage = @"Apple’s music catalog returned an invalid response.";
+        return nil;
+    }
+    return results;
+}
+
+- (NSDictionary *)appleMetadataForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album
+                                duration:(NSTimeInterval)duration errorMessage:(NSString **)errorMessage {
+    if (errorMessage) *errorMessage = nil;
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"only_local_mode"] ||
+        IGMediaFieldIsMissing(artist, @"Artist") || IGMediaFieldIsMissing(title, @"Title")) return nil;
+
+    NSString *primaryArtist = [[artist componentsSeparatedByString:@","] firstObject];
+    NSString *term = [NSString stringWithFormat:@"%@ %@", primaryArtist, title];
+    NSString *region = [[[NSLocale currentLocale] objectForKey:NSLocaleCountryCode] uppercaseString];
+    NSString *alternate = region.length == 2 && ![region isEqualToString:@"US"] ? region : @"GB";
+    NSString *requestError = nil;
+    BOOL receivedResults = NO;
+    for (NSString *storefront in @[@"US", alternate]) {
+        NSArray *results = [self appleSongResultsForTerm:term storefront:storefront errorMessage:&requestError];
+        if (!results) continue;
+        receivedResults = YES;
+        NSArray *matchingDuration = results;
+        if (duration > 0 && IGMediaFieldIsMissing(album, @"Album")) {
+            matchingDuration = [results filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id result, NSDictionary *bindings) {
+                if (![result isKindOfClass:[NSDictionary class]]) return NO;
+                NSTimeInterval seconds = [IGMediaJSONNumber(result[@"trackTimeMillis"]) doubleValue] / 1000.0;
+                return seconds > 0 && fabs(seconds - duration) <= 2.5;
+            }]];
+        }
+        NSDictionary *exact = IGMediaBestAppleMusicMatch(matchingDuration, artist, title, album);
+        if (exact) return exact;
+        if (IGMediaFieldIsMissing(album, @"Album")) {
+            NSString *albumMatch = IGMediaAlbumForRecording(matchingDuration, artist, title, duration);
+            if (albumMatch) return @{@"alb": albumMatch};
+        }
+    }
+    if (!receivedResults && errorMessage) *errorMessage = requestError;
+    return nil;
 }
 
 - (void)searchVideoMetadataForTitle:(NSString *)title
@@ -945,7 +1048,11 @@ static NSArray *IGMediaTVMazeEpisodeMatches(NSData *data, NSInteger requestedSea
                 "            on error\n"
                 "                set hasLyrics to \"UNKNOWN\"\n"
                 "            end try\n"
-                "            set out to out & pid & tab & nm & tab & art & tab & alb & tab & gen & tab & trk & tab & hasLyrics & linefeed\n"
+                "            set millis to 0\n"
+                "            try\n"
+                "                set millis to round ((duration of t) * 1000)\n"
+                "            end try\n"
+                "            set out to out & pid & tab & nm & tab & art & tab & alb & tab & gen & tab & trk & tab & hasLyrics & tab & my numberValue(millis) & linefeed\n"
                 "        on error\n"
                 "            set out to out & \"SKIP\" & linefeed\n"
                 "        end try\n"
@@ -988,7 +1095,9 @@ static NSArray *IGMediaTVMazeEpisodeMatches(NSData *data, NSInteger requestedSea
                         continue;
                     }
                     NSString *metadataError = nil;
-                    NSDictionary *metadata = needsMetadata ? [self appleMetadataForArtist:track[@"artist"] title:track[@"title"] album:track[@"album"] errorMessage:&metadataError] : nil;
+                    NSTimeInterval duration = parts.count > 7 ? [parts[7] doubleValue] / 1000.0 : 0;
+                    NSDictionary *metadata = needsMetadata ? [self appleMetadataForArtist:track[@"artist"] title:track[@"title"]
+                        album:track[@"album"] duration:duration errorMessage:&metadataError] : nil;
                     NSString *lyricsError = nil;
                     NSString *lyrics = nil;
                     if (needsLyrics) {
