@@ -67,7 +67,7 @@ static NSArray *IGUSBTestMusicNames(NSURL *root) {
 @end
 @implementation IGMetadataRepairTestManager
 - (id)metadataLibraryService { return self.testLibrary; }
-- (NSDictionary *)appleMetadataForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album errorMessage:(NSString **)errorMessage {
+- (NSDictionary *)appleMetadataForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album duration:(NSTimeInterval)duration errorMessage:(NSString **)errorMessage {
     if (errorMessage) *errorMessage = nil;
     if ([title isEqualToString:@"Unmatched"]) return nil;
     if ([title isEqualToString:@"Network Error"]) {
@@ -82,6 +82,26 @@ static NSArray *IGUSBTestMusicNames(NSURL *root) {
     return nil;
 }
 - (void)dealloc { [_testLibrary release]; [super dealloc]; }
+@end
+
+@interface IGMediaFixerManager (CatalogTests)
+- (NSDictionary *)appleMetadataForArtist:(NSString *)artist title:(NSString *)title album:(NSString *)album
+                                duration:(NSTimeInterval)duration errorMessage:(NSString **)errorMessage;
+@end
+
+@interface IGCatalogRetryTestManager : IGMediaFixerManager
+@property (nonatomic) NSInteger requestCount;
+@end
+
+@implementation IGCatalogRetryTestManager
+- (NSArray *)appleSongResultsForTerm:(NSString *)term storefront:(NSString *)storefront errorMessage:(NSString **)errorMessage {
+    self.requestCount++;
+    if (self.requestCount == 1) {
+        if (errorMessage) *errorMessage = @"Timed out";
+        return nil;
+    }
+    return @[@{@"artistName": @"Artist", @"trackName": @"Song", @"collectionName": @"Album", @"trackTimeMillis": @180000}];
+}
 @end
 
 @interface IGBusinessLogicTests : XCTestCase @end
@@ -258,6 +278,52 @@ static NSArray *IGUSBTestMusicNames(NSURL *root) {
     XCTAssertEqualObjects(IGMediaBestAppleMusicMatch(@[compilation, studio], @"The Artist", @"A Song", @"Original Album")[@"trackNumber"], @2);
     XCTAssertNil(IGMediaBestAppleMusicMatch(@[studio], @"Other Artist", @"A Song", @""));
     XCTAssertNil(IGMediaBestAppleMusicMatch(@[studio], @"", @"A Song", @""));
+}
+
+- (void)testAlbumRecoveryMatchesDurationAndKeepsEditionAmbiguity {
+    NSDictionary *albumEdit = @{@"artistName": @"Hikaru Utada", @"trackName": @"Automatic (Remastered 2014)",
+                                @"collectionName": @"First Love (Remastered 2014)", @"trackTimeMillis": @328208};
+    NSDictionary *single = @{@"artistName": @"Hikaru Utada", @"trackName": @"Automatic",
+                             @"collectionName": @"Automatic / Time Will Tell - Single", @"trackTimeMillis": @312067};
+    NSDictionary *live = @{@"artistName": @"Hikaru Utada", @"trackName": @"Automatic (Live Version)",
+                           @"collectionName": @"Live Tour", @"trackTimeMillis": @312000};
+    XCTAssertEqualObjects(IGMediaAlbumForRecording(@[albumEdit, single, live], @"Utada Hikaru", @"Automatic", 312.11),
+                          @"Automatic / Time Will Tell");
+    XCTAssertEqualObjects(IGMediaAlbumForRecording(@[albumEdit, single, live], @"Utada Hikaru", @"Automatic", 328.21),
+                          @"First Love");
+    XCTAssertNil(IGMediaAlbumForRecording(@[live], @"Utada Hikaru", @"Automatic", 312.11));
+    XCTAssertNil(IGMediaAlbumForRecording(@[single], @"Utada Hikaru", @"Automatic", 0));
+
+    NSDictionary *guest = @{@"artistName": @"Kid Cudi", @"trackName": @"Pursuit of Happiness (Nightmare) [feat. MGMT & Ratatat]",
+                            @"collectionName": @"Man on the Moon: The End of Day", @"trackTimeMillis": @295293};
+    NSDictionary *differentAlbum = @{@"artistName": @"Kid Cudi", @"trackName": guest[@"trackName"],
+                                      @"collectionName": @"Unrelated Compilation", @"trackTimeMillis": @295293};
+    XCTAssertEqualObjects(IGMediaAlbumForRecording(@[guest], @"Kid Cudi, MGMT, Ratatat",
+                                                   @"Pursuit of Happiness (Nightmare)", 295.34), guest[@"collectionName"]);
+    XCTAssertNil(IGMediaAlbumForRecording(@[guest, differentAlbum], @"Kid Cudi, MGMT, Ratatat",
+                                         @"Pursuit of Happiness (Nightmare)", 295.34));
+    NSMutableDictionary *anotherArtistsRelease = [NSMutableDictionary dictionaryWithDictionary:differentAlbum];
+    anotherArtistsRelease[@"collectionArtistName"] = @"Another Artist";
+    XCTAssertEqualObjects(IGMediaAlbumForRecording(@[guest, anotherArtistsRelease], @"Kid Cudi, MGMT, Ratatat",
+                                                   @"Pursuit of Happiness (Nightmare)", 295.34), guest[@"collectionName"]);
+}
+
+- (void)testCatalogRetryUsesSecondStorefrontAfterTimeout {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id saved = [[defaults objectForKey:@"only_local_mode"] retain];
+    [defaults setBool:NO forKey:@"only_local_mode"];
+    @try {
+        IGCatalogRetryTestManager *manager = [[[IGCatalogRetryTestManager alloc] init] autorelease];
+        NSString *error = nil;
+        NSDictionary *match = [manager appleMetadataForArtist:@"Artist" title:@"Song" album:@"" duration:180 errorMessage:&error];
+        XCTAssertEqualObjects(match[@"alb"], @"Album");
+        XCTAssertNil(error);
+        XCTAssertEqual(manager.requestCount, (NSInteger)2);
+    } @finally {
+        if (saved) [defaults setObject:saved forKey:@"only_local_mode"];
+        else [defaults removeObjectForKey:@"only_local_mode"];
+        [saved release];
+    }
 }
 
 - (void)testMissingMetadataRepairPreservesExistingLyricsAndDisabledFields {
